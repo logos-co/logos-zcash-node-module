@@ -44,6 +44,12 @@ pub trait ZcashNodeModule: Send + Sync + 'static {
     /// Reads from the local node over IPC, sends as set_local_sends says. `{ ok, network,
     /// localNode }`. Backend only.
     fn set_local_node(&self, network: String, enabled: bool) -> String;
+    /// Selects which local-node module handles local reads (`zebrad_module`, `zakurad_module`,
+    /// or empty string for auto). `{ ok, network, localNodeModule }`. Backend only.
+    fn set_local_node_module(&self, network: String, module: String) -> String;
+    /// Lets reads of history a pruned local node dropped go to the public servers (over Tor);
+    /// off by default. `{ ok, network, prunedFallback }`. Backend only.
+    fn set_pruned_fallback(&self, network: String, on: bool) -> String;
     /// `public`, `local` or `own`: the server list, the local node, or the user's own server.
     /// Only public servers follow Use Tor for. `{ ok, network, chainSource }`. Backend only.
     fn set_chain_source(&self, network: String, source: String) -> String;
@@ -143,6 +149,14 @@ impl ZcashNodeModule for ZcashNodeModuleImpl {
         self.gated(Access::Backend, |n| n.set_local_node(&network, enabled))
     }
 
+    fn set_local_node_module(&self, network: String, module: String) -> String {
+        self.gated(Access::Backend, |n| n.set_local_node_module(&network, &module))
+    }
+
+    fn set_pruned_fallback(&self, network: String, on: bool) -> String {
+        self.gated(Access::Backend, |n| n.set_pruned_fallback(&network, on))
+    }
+
     fn set_chain_source(&self, network: String, source: String) -> String {
         self.gated(Access::Backend, |n| n.set_chain_source(&network, &source))
     }
@@ -188,7 +202,8 @@ impl ZcashNodeModule for ZcashNodeModuleImpl {
             Event::RoutesChanged { network } => emit_routes_changed(network.name()),
         });
         let node = Node::open(Some(dir.join(FILE_NAME)), sink);
-        node.set_local_status(Arc::new(ZebradStatus::default()));
+        node.set_local_provider(crate::node::ZEBRAD_MODULE, Arc::new(ZebradStatus::default()));
+        node.set_local_provider(crate::node::ZAKURAD_MODULE, Arc::new(ZakuradStatus::default()));
         crate::net::tor::set_tor(Arc::new(TorIpc::default()));
         if self.node.set(node.clone()).is_ok() {
             match TorFollower::start(node.clone()) {
@@ -329,19 +344,39 @@ impl crate::net::tor::TorRequests for TorIpc {
 #[derive(Default)]
 struct ZebradStatus(std::sync::OnceLock<zebrad_module::ZebradModuleClient>);
 
-/// Bounded so an absent zebrad_module costs 1.5 s, not the protocol deadline.
+/// Bounded so an absent local node module costs 1.5 s, not the protocol deadline.
 const LOCAL_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
+
+fn map_local_status<I, E>(module: &str, r: Result<I, E>) -> Result<serde_json::Value, String>
+where
+    I: IntoIterator<Item = (String, serde_json::Value)>,
+    E: std::fmt::Display,
+{
+    r.map(|m| serde_json::Value::Object(m.into_iter().collect())).map_err(|e| {
+        let s = e.to_string();
+        if s.contains("object_unavailable") {
+            format!("{module} is not loaded")
+        } else {
+            format!("{module}: {s}")
+        }
+    })
+}
 
 impl crate::node::LocalStatus for ZebradStatus {
     fn status(&self) -> Result<serde_json::Value, String> {
-        self.0
-            .get_or_init(zebrad_module::ZebradModuleClient::new)
-            .status_with_timeout(LOCAL_BUDGET)
-            .map(|m| serde_json::Value::Object(m.into_iter().collect()))
-            .map_err(|e| {
-                let s = e.to_string();
-                if s.contains("object_unavailable") { "zebrad_module is not loaded".into() } else { format!("zebrad_module: {s}") }
-            })
+        let r = self.0.get_or_init(zebrad_module::ZebradModuleClient::new).status_with_timeout(LOCAL_BUDGET);
+        map_local_status(crate::node::ZEBRAD_MODULE, r)
+    }
+}
+
+/// zakurad_module, an OPTIONAL dependency: coexists with zebrad_module.
+#[derive(Default)]
+struct ZakuradStatus(std::sync::OnceLock<zakurad_module::ZakuradModuleClient>);
+
+impl crate::node::LocalStatus for ZakuradStatus {
+    fn status(&self) -> Result<serde_json::Value, String> {
+        let r = self.0.get_or_init(zakurad_module::ZakuradModuleClient::new).status_with_timeout(LOCAL_BUDGET);
+        map_local_status(crate::node::ZAKURAD_MODULE, r)
     }
 }
 

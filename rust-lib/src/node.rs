@@ -1,7 +1,7 @@
 //! The module without the SDK: server lists, proxy, route table, live health and
 //! events. The glue gates callers and forwards here; replies are flat JSON strings.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -158,7 +158,15 @@ pub struct Node {
     path: Option<PathBuf>,
     sink: Sink,
     wake: Notify,
-    local: Mutex<Option<Arc<dyn LocalStatus>>>,
+    local: Mutex<BTreeMap<String, Arc<dyn LocalStatus>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LocalPruning {
+    pub pruned: bool,
+    pub lowest_retained_height: Option<u64>,
+    pub storage_mode: Option<String>,
+    pub disk_usage_bytes: Option<i64>,
 }
 
 struct Inner {
@@ -173,6 +181,10 @@ struct Inner {
     watch: Watch,
     /// Networks the backend says a wallet is open on: torUse is locked meanwhile.
     wallet_open: BTreeSet<ZNetwork>,
+    /// Cached pruning telemetry by `(network, module)` updated when probing local nodes.
+    local_pruning: HashMap<(ZNetwork, String), LocalPruning>,
+    /// Which local modules are known available on each network.
+    available_local: BTreeSet<(ZNetwork, String)>,
 }
 
 pub fn now() -> u64 {
@@ -181,6 +193,10 @@ pub fn now() -> u64 {
 
 fn bad_network() -> String {
     reply::err("network must be mainnet or testnet")
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Serialize)]
@@ -200,6 +216,16 @@ struct RouteTable<'a> {
     direct: Vec<String>,
     tor_use: TorUse,
     direct_for: Vec<CallClass>,
+    #[serde(skip_serializing_if = "is_false")]
+    local_pruned: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lowest_retained_height: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    fallback_sync: Vec<Route>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    fallback_details: Vec<Route>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    fallback_taddr: Vec<Route>,
 }
 
 /// Every network until a backend says which one a wallet is open on, if any.
@@ -292,21 +318,55 @@ impl Inner {
             direct: direct_urls(cfg, list),
             tor_use: cfg.tor_use,
             direct_for: direct_for(mode),
+            local_pruned: false,
+            lowest_retained_height: None,
+            fallback_sync: vec![],
+            fallback_details: vec![],
+            fallback_taddr: vec![],
         };
         serde_json::to_string(&table).unwrap_or_else(reply::err)
     }
 
-    /// Every read from the local node, which checks the chain itself, so nothing is cross-checked.
-    /// Sends go through the servers over Tor whatever Use Tor for says, even when none is usable
-    /// right now, or through the node alone when the user chose that or enabled no server.
+    fn active_local_module(&self, net: ZNetwork, cfg: &NetConfig) -> &'static str {
+        match cfg.local_node_module.as_deref() {
+            Some(m) if m == ZAKURAD_MODULE => ZAKURAD_MODULE,
+            Some(_) => ZEBRAD_MODULE,
+            None => {
+                if self.available_local.contains(&(net, ZEBRAD_MODULE.into())) {
+                    ZEBRAD_MODULE
+                } else if self.available_local.contains(&(net, ZAKURAD_MODULE.into())) {
+                    ZAKURAD_MODULE
+                } else {
+                    ZEBRAD_MODULE
+                }
+            }
+        }
+    }
+
+    /// Every read from the active local node, which checks the chain itself, so nothing is cross-checked.
+    /// When the local node is pruned and the user allowed it (`prunedFallback`), public usable fallback routes are included for historical lookups
+    /// below `lowestRetainedHeight` (unless `localSends == node`, where no public server is contacted).
     fn local_route_table(&self, net: ZNetwork, cfg: &NetConfig, dial: &Dial) -> String {
-        let local = vec![Route { id: "local".into(), url: LOCAL_NODE_URL.into(), operator: "local".into() }];
+        let active = self.active_local_module(net, cfg);
+        let url = local_node_url(active);
+        let local = vec![Route { id: "local".into(), url: url.into(), operator: "local".into() }];
         let senders = cfg.senders();
-        let remote = self.usable_routes(net, &cfg.servers).broadcast;
+        let pruning = self.local_pruning.get(&(net, active.into())).filter(|p| p.pruned);
+        let allow_remote = cfg.local_sends != LocalSends::Node;
+        let usable_remote = allow_remote.then(|| self.usable_routes(net, &cfg.servers));
+        let (fallback_sync, fallback_details, fallback_taddr) = match (pruning.is_some() && cfg.pruned_fallback, &usable_remote) {
+            (true, Some(r)) => (r.sync.clone(), r.details.clone(), r.taddr.clone()),
+            _ => (vec![], vec![], vec![]),
+        };
+        let need_remote =
+            !senders.is_empty() || !fallback_sync.is_empty() || !fallback_details.is_empty() || !fallback_taddr.is_empty();
+        let has_lan_remote = senders.iter().any(|s| is_lan_url(&s.url))
+            || fallback_sync.iter().chain(&fallback_details).chain(&fallback_taddr).any(|r| is_lan_url(&r.url));
+        let remote_broadcast = usable_remote.map(|r| r.broadcast).unwrap_or_default();
         let (broadcast, proxy) = match dial {
-            _ if senders.is_empty() => (local.clone(), ""),
-            Some(p) => (remote, p.as_str()),
-            None if senders.iter().any(|s| is_lan_url(&s.url)) => (remote, DIRECT),
+            _ if !need_remote => (local.clone(), ""),
+            Some(p) => (if senders.is_empty() { local.clone() } else { remote_broadcast }, p.as_str()),
+            None if has_lan_remote => (if senders.is_empty() { local.clone() } else { remote_broadcast }, DIRECT),
             None => return reply::err(NO_PROXY),
         };
         let table = RouteTable {
@@ -324,6 +384,11 @@ impl Inner {
             direct: vec![],
             tor_use: cfg.tor_use,
             direct_for: vec![],
+            local_pruned: pruning.is_some(),
+            lowest_retained_height: pruning.and_then(|p| p.lowest_retained_height),
+            fallback_sync,
+            fallback_details,
+            fallback_taddr,
         };
         serde_json::to_string(&table).unwrap_or_else(reply::err)
     }
@@ -353,6 +418,11 @@ impl Inner {
             direct: direct_urls(cfg, [own]),
             tor_use: cfg.tor_use,
             direct_for: vec![],
+            local_pruned: false,
+            lowest_retained_height: None,
+            fallback_sync: vec![],
+            fallback_details: vec![],
+            fallback_taddr: vec![],
         };
         serde_json::to_string(&table).unwrap_or_else(reply::err)
     }
@@ -439,12 +509,38 @@ fn signature(health: &Value) -> String {
 fn servers_reply(net: ZNetwork, cfg: &NetConfig) -> String {
     reply::ok(json!({"network": net.name(), "preset": cfg.preset, "servers": cfg.servers,
                      "proxy": cfg.proxy, "proxyRequired": cfg.proxy_required, "localNode": cfg.local_node,
+                     "localNodeModule": cfg.local_node_module, "prunedFallback": cfg.pruned_fallback,
                      "chainSource": cfg.chain_source(), "own": cfg.own, "localSends": cfg.local_sends,
                      "localSendsFor": [ChainSource::Local, ChainSource::Own]}))
 }
 
-/// The route the wallet core reaches the local node by, over Logos IPC.
+/// Known local node module names.
+pub const ZEBRAD_MODULE: &str = "zebrad_module";
+pub const ZAKURAD_MODULE: &str = "zakurad_module";
+pub const LOCAL_MODULES: [&str; 2] = [ZEBRAD_MODULE, ZAKURAD_MODULE];
+
+/// The route the wallet core reaches a local node by, over Logos IPC.
 pub const LOCAL_NODE_URL: &str = "logos://zebrad_module";
+pub const ZAKURA_NODE_URL: &str = "logos://zakurad_module";
+
+pub fn is_known_local_module(module: &str) -> bool {
+    LOCAL_MODULES.contains(&module)
+}
+
+pub fn local_node_url(module: &str) -> &'static str {
+    match module {
+        ZAKURAD_MODULE => ZAKURA_NODE_URL,
+        _ => LOCAL_NODE_URL,
+    }
+}
+
+fn pruning_from_status(st: &Value) -> LocalPruning {
+    let pruned = st["pruned"].as_bool().unwrap_or(false) || st["storageMode"].as_str() == Some("pruned");
+    let lowest_retained_height = st["lowestRetainedHeight"].as_i64().filter(|&h| h >= 0).map(|h| h as u64);
+    let storage_mode = st["storageMode"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+    let disk_usage_bytes = st["diskUsageBytes"].as_i64().filter(|&b| b >= 0);
+    LocalPruning { pruned, lowest_retained_height, storage_mode, disk_usage_bytes }
+}
 
 /// zebrad_module's status, when it is loaded. A trait so the pure tests can stand one in.
 pub trait LocalStatus: Send + Sync {
@@ -466,11 +562,13 @@ impl Node {
             tor: None,
             watch: Watch::All,
             wallet_open: BTreeSet::new(),
+            local_pruning: HashMap::new(),
+            available_local: BTreeSet::new(),
         };
         for net in networks() {
             let _ = inner.changes(net);
         }
-        Arc::new(Self { inner: Mutex::new(inner), path, sink, wake: Notify::new(), local: Mutex::new(None) })
+        Arc::new(Self { inner: Mutex::new(inner), path, sink, wake: Notify::new(), local: Mutex::new(BTreeMap::new()) })
     }
 
     /// Notified when the servers or the proxy change, so the poller looks at once.
@@ -703,7 +801,28 @@ impl Node {
 
     /// Installed by the glue when zebrad_module is a dependency.
     pub fn set_local_status(&self, s: Arc<dyn LocalStatus>) {
-        *self.local.lock().unwrap() = Some(s);
+        self.set_local_provider(ZEBRAD_MODULE, s);
+    }
+
+    /// Registers a named local-node status provider (`zebrad_module` or `zakurad_module`).
+    pub fn set_local_provider(&self, module: &str, s: Arc<dyn LocalStatus>) {
+        self.local.lock().unwrap().insert(module.into(), s);
+    }
+
+    pub fn set_local_node_module(&self, network: &str, module: &str) -> String {
+        let Some(net) = ZNetwork::parse(network) else { return bad_network() };
+        let module = module.trim();
+        let chosen = if module.is_empty() {
+            None
+        } else if is_known_local_module(module) {
+            Some(module.to_string())
+        } else {
+            return reply::err("module must be zebrad_module, zakurad_module or empty");
+        };
+        self.mutate(net, true, |cfg| {
+            cfg.local_node_module = chosen.clone();
+            Ok((reply::ok(json!({"network": net.name(), "localNodeModule": cfg.local_node_module})), vec![]))
+        })
     }
 
     pub fn set_local_node(&self, network: &str, enabled: bool) -> String {
@@ -751,6 +870,16 @@ impl Node {
 
     /// `servers` or `node`, for the local node and the user's own server alike: sends go through
     /// the servers over Tor, or through the node or that server alone. `{ ok, network, localSends }`.
+    /// Lets reads of history a pruned local node dropped go to the public servers (over Tor), or
+    /// stops them. `{ ok, network, prunedFallback }`.
+    pub fn set_pruned_fallback(&self, network: &str, on: bool) -> String {
+        let Some(net) = ZNetwork::parse(network) else { return bad_network() };
+        self.mutate(net, true, |cfg| {
+            cfg.pruned_fallback = on;
+            Ok((reply::ok(json!({"network": net.name(), "prunedFallback": on})), vec![]))
+        })
+    }
+
     pub fn set_local_sends(&self, network: &str, via: &str) -> String {
         let Some(net) = ZNetwork::parse(network) else { return bad_network() };
         let Some(via) = LocalSends::parse(via) else { return reply::err("sends go through servers or node") };
@@ -760,23 +889,117 @@ impl Node {
         })
     }
 
-    /// `{ ok, enabled, available, status? , error? }`: whether reads go to the local node, and
-    /// whether zebrad_module runs it for `network` now.
+    /// `{ ok, enabled, available, module, url, status?, error?, nodes }`: whether reads go to the
+    /// local node, and status for all known local node providers (`zebrad_module`, `zakurad_module`).
     pub fn local_node(&self, network: &str) -> String {
         let Some(net) = ZNetwork::parse(network) else { return bad_network() };
-        let enabled = self.lock().cfg(net).local_node;
-        let source = self.local.lock().unwrap().clone();
-        let Some(source) = source else {
-            return reply::ok(json!({"enabled": enabled, "available": false, "error": "zebrad_module is not installed"}));
+        let (enabled, configured_module) = {
+            let inner = self.lock();
+            let cfg = inner.cfg(net);
+            (cfg.local_node, cfg.local_node_module.clone())
         };
-        match source.status() {
-            Ok(st) => {
-                // zebrad_module may name the network as Zebra does ("Testnet").
-                let on_net = st["network"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(net.name()));
-                let available = st["state"] == "running" && on_net;
-                reply::ok(json!({"enabled": enabled, "available": available, "status": st}))
+        let providers: Vec<(String, Arc<dyn LocalStatus>)> = {
+            let guard = self.local.lock().unwrap();
+            LOCAL_MODULES.iter().filter_map(|m| guard.get(*m).map(|p| ((*m).to_string(), p.clone()))).collect()
+        };
+        let probed: HashMap<String, Result<Value, String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = providers
+                .into_iter()
+                .map(|(name, prov)| (name, scope.spawn(move || prov.status())))
+                .collect();
+            handles
+                .into_iter()
+                .map(|(name, h)| {
+                    let res = h.join().unwrap_or_else(|_| Err("local status panicked".into()));
+                    (name, res)
+                })
+                .collect()
+        });
+
+        let mut nodes = Vec::with_capacity(LOCAL_MODULES.len());
+        let mut parsed: HashMap<&'static str, (bool, Result<Value, String>, LocalPruning)> = HashMap::new();
+        for &module in &LOCAL_MODULES {
+            let url = local_node_url(module);
+            let res = probed
+                .get(module)
+                .cloned()
+                .unwrap_or_else(|| Err(format!("{module} is not installed")));
+            let (available, pruning, entry) = match &res {
+                Ok(st) => {
+                    let on_net = st["network"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(net.name()));
+                    let available = st["state"] == "running" && on_net;
+                    let p = if available { pruning_from_status(st) } else { LocalPruning::default() };
+                    let v = json!({
+                        "module": module,
+                        "url": url,
+                        "available": available,
+                        "pruned": p.pruned,
+                        "lowestRetainedHeight": p.lowest_retained_height,
+                        "storageMode": p.storage_mode,
+                        "diskUsageBytes": p.disk_usage_bytes,
+                        "status": st,
+                    });
+                    (available, p, v)
+                }
+                Err(e) => (
+                    false,
+                    LocalPruning::default(),
+                    json!({
+                        "module": module,
+                        "url": url,
+                        "available": false,
+                        "pruned": false,
+                        "error": e,
+                    }),
+                ),
+            };
+            nodes.push(entry);
+            parsed.insert(module, (available, res, pruning));
+        }
+
+        let events = {
+            let mut inner = self.lock();
+            for (&module, (available, _, pruning)) in &parsed {
+                let key = (net, module.to_string());
+                if *available {
+                    inner.available_local.insert(key.clone());
+                    inner.local_pruning.insert(key, pruning.clone());
+                } else {
+                    inner.available_local.remove(&key);
+                    inner.local_pruning.remove(&key);
+                }
             }
-            Err(e) => reply::ok(json!({"enabled": enabled, "available": false, "error": e})),
+            inner.changes(net)
+        };
+        self.emit(events);
+
+        let selected = match configured_module.as_deref() {
+            Some(m) if is_known_local_module(m) => LOCAL_MODULES.iter().copied().find(|c| *c == m).unwrap_or(ZEBRAD_MODULE),
+            _ => LOCAL_MODULES
+                .iter()
+                .copied()
+                .find(|m| parsed.get(m).is_some_and(|(avail, _, _)| *avail))
+                .unwrap_or(ZEBRAD_MODULE),
+        };
+        let selected_url = local_node_url(selected);
+        let (available, res, _) = parsed.remove(selected).unwrap();
+        match res {
+            Ok(st) => reply::ok(json!({
+                "enabled": enabled,
+                "available": available,
+                "module": selected,
+                "url": selected_url,
+                "status": st,
+                "nodes": nodes,
+            })),
+            Err(e) => reply::ok(json!({
+                "enabled": enabled,
+                "available": false,
+                "module": selected,
+                "url": selected_url,
+                "error": e,
+                "nodes": nodes,
+            })),
         }
     }
 
@@ -1596,5 +1819,69 @@ mod tests {
         assert!(polled(&h.node).is_empty() && h.node.poll_plan().1.is_empty());
         assert!(!h.node.uses_built_in_tor());
         assert_eq!(v(h.node.watch("moonnet"))["ok"], false);
+    }
+
+    #[test]
+    fn coexistence_switching_and_hybrid_pruned_routing() {
+        let h = harness();
+        h.node.set_local_provider(ZEBRAD_MODULE, Arc::new(FakeLocal(json!({"state": "stopped", "network": ""}))));
+        h.node.set_local_provider(
+            ZAKURAD_MODULE,
+            Arc::new(FakeLocal(json!({
+                "state": "running",
+                "network": "Testnet",
+                "height": 450_500,
+                "pruned": true,
+                "storageMode": "pruned",
+                "lowestRetainedHeight": 440_500,
+                "diskUsageBytes": 12_000_000_000_i64,
+            }))),
+        );
+        h.node.set_local_node("testnet", true);
+        h.take();
+
+        // Auto mode picks zakurad_module when only it is running on testnet, and advertises hybrid fallback.
+        let ln = v(h.node.local_node("testnet"));
+        assert_eq!((&ln["available"], &ln["module"], &ln["url"]), (&json!(true), &json!(ZAKURAD_MODULE), &json!(ZAKURA_NODE_URL)));
+        assert_eq!(ln["nodes"].as_array().unwrap().len(), 2);
+        assert!(h.take().contains(&"routes testnet".to_string()));
+
+        // Pruned history stays unread until the user allows the public servers for it.
+        let rt = v(h.node.route_table("testnet"));
+        assert_eq!(rt["sync"][0]["url"], ZAKURA_NODE_URL);
+        assert_eq!(rt["localPruned"], true);
+        assert!(rt.get("fallbackSync").is_none() && rt.get("fallbackTaddr").is_none());
+        assert_eq!(v(h.node.set_pruned_fallback("testnet", true))["prunedFallback"], true);
+        assert_eq!(v(h.node.servers("testnet"))["prunedFallback"], true);
+
+        let rt = v(h.node.route_table("testnet"));
+        assert_eq!(rt["sync"][0]["url"], ZAKURA_NODE_URL);
+        assert_eq!(rt["localPruned"], true);
+        assert_eq!(rt["lowestRetainedHeight"], 440_500);
+        assert_eq!(ids(&rt, "fallbackSync"), ["testnet.zec.rocks", "tl.ombie.cash"]);
+        assert_eq!(ids(&rt, "fallbackDetails"), ["testnet.zec.rocks", "tl.ombie.cash"]);
+        assert_eq!(ids(&rt, "fallbackTaddr"), ["testnet.zec.rocks", "tl.ombie.cash"]);
+        assert_eq!(rt["proxy"], BUILT_IN);
+
+        // Switching explicitly to zebrad_module when both coexist uses logos://zebrad_module and clears pruned flag.
+        h.node.set_local_provider(ZEBRAD_MODULE, Arc::new(FakeLocal(json!({"state": "running", "network": "Testnet", "height": 450_500}))));
+        let ln = v(h.node.local_node("testnet"));
+        assert_eq!(ln["module"], ZEBRAD_MODULE);
+        assert_eq!(v(h.node.set_local_node_module("testnet", ZAKURAD_MODULE))["localNodeModule"], ZAKURAD_MODULE);
+        assert_eq!(v(h.node.route_table("testnet"))["sync"][0]["url"], ZAKURA_NODE_URL);
+        assert_eq!(v(h.node.set_local_node_module("testnet", ZEBRAD_MODULE))["localNodeModule"], ZEBRAD_MODULE);
+        let rt_zebra = v(h.node.route_table("testnet"));
+        assert_eq!(rt_zebra["sync"][0]["url"], LOCAL_NODE_URL);
+        assert!(rt_zebra.get("localPruned").is_none());
+        assert!(rt_zebra.get("fallbackSync").is_none());
+
+        // Invalid module name refused; localSends == "node" suppresses remote fallbacks.
+        assert_eq!(v(h.node.set_local_node_module("testnet", "other_node"))["ok"], false);
+        h.node.set_local_node_module("testnet", ZAKURAD_MODULE);
+        h.node.set_local_sends("testnet", "node");
+        let rt_private = v(h.node.route_table("testnet"));
+        assert_eq!(rt_private["localPruned"], true);
+        assert!(rt_private.get("fallbackSync").is_none());
+        assert_eq!(rt_private["proxy"], "");
     }
 }

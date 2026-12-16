@@ -33,9 +33,16 @@ pub struct NetConfig {
     /// By server id.
     #[serde(default)]
     pub suspects: BTreeMap<String, Suspicion>,
-    /// Reads go to the local node (zebrad_module) over IPC; broadcasts stay on the servers.
+    /// Reads go to the local node over IPC; broadcasts stay on the servers.
     #[serde(default)]
     pub local_node: bool,
+    /// Explicit local-node provider (`zebrad_module` or `zakurad_module`), or auto when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_node_module: Option<String>,
+    /// History a pruned local node dropped may be read from the public servers (over Tor). Off
+    /// until the user turns it on: those reads name the wallet's transparent addresses.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pruned_fallback: bool,
     /// The preset hosts this list has been offered, so each new one is offered once.
     #[serde(default)]
     pub presets_seen: Vec<String>,
@@ -109,7 +116,7 @@ impl NetConfig {
     pub fn seeded(net: ZNetwork) -> Self {
         // Regtest has no presets and no default proxy: the test harness sets both.
         if net == ZNetwork::Regtest {
-            return Self { preset: Preset::Custom, servers: vec![], proxy: None, proxy_required: false, suspects: BTreeMap::new(), local_node: false, presets_seen: vec![], own: None, own_on: false, local_sends: LocalSends::Servers,
+            return Self { preset: Preset::Custom, servers: vec![], proxy: None, proxy_required: false, suspects: BTreeMap::new(), local_node: false, local_node_module: None, pruned_fallback: false, presets_seen: vec![], own: None, own_on: false, local_sends: LocalSends::Servers,
                           tor_use: TorUse::default(), tor_use_chosen: false, tor_use_migrated: false };
         }
         Self {
@@ -119,6 +126,8 @@ impl NetConfig {
             proxy_required: true,
             suspects: BTreeMap::new(),
             local_node: false,
+            local_node_module: None,
+            pruned_fallback: false,
             presets_seen: preset_ids(net),
             own: None,
             own_on: false,
@@ -245,6 +254,11 @@ impl NetConfig {
         if let Some(p) = &self.proxy {
             if proxy::normalize(p)? != *p {
                 return Err(format!("proxy {p} is not normalized"));
+            }
+        }
+        if let Some(m) = &self.local_node_module {
+            if !crate::node::is_known_local_module(m) {
+                return Err(format!("unknown local node module {m}"));
             }
         }
         match self.suspects.keys().find(|id| self.server(id).is_none()) {
