@@ -2663,23 +2663,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[patch.unused]]
-name = "pczt"
-version = "0.10.0"
-source = "git+https://github.com/zcash/librustzcash?rev=3479db432b4bf51a87d0d73c426c8963d82f7418#3479db432b4bf51a87d0d73c426c8963d82f7418"
-
-[[patch.unused]]
-name = "zcash_client_sqlite"
-version = "0.23.0"
-source = "git+https://github.com/zcash/librustzcash?rev=3479db432b4bf51a87d0d73c426c8963d82f7418#3479db432b4bf51a87d0d73c426c8963d82f7418"
-
-[[patch.unused]]
-name = "zcash_pool_migration"
-version = "0.2.0"
-source = "git+https://github.com/zcash/librustzcash?rev=3479db432b4bf51a87d0d73c426c8963d82f7418#3479db432b4bf51a87d0d73c426c8963d82f7418"
-
-[[patch.unused]]
-name = "zcash_proofs"
-version = "0.32.0"
-source = "git+https://github.com/zcash/librustzcash?rev=3479db432b4bf51a87d0d73c426c8963d82f7418#3479db432b4bf51a87d0d73c426c8963d82f7418"
