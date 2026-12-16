@@ -17,7 +17,7 @@ zcash_client_backend = { version = "=0.25.0", default-features = false, features
     "lightwalletd-tonic-transport",
     "lightwalletd-tonic-tls-webpki-roots",
 ] }
-zcash_protocol = { version = "=0.11.0", features = ["local-consensus"] }
+zcash_protocol = { version = "=0.12.0", features = ["local-consensus"] }
 
 # Network: gRPC over the built-in Tor's IPC requests, or a socks5h connector.
 tonic = { version = "0.14", default-features = false, features = ["transport", "tls-ring", "tls-webpki-roots", "codegen"] }
@@ -51,3 +51,20 @@ logos_module = ["dep:logos-rust-sdk"]
 
 [profile.release]
 panic = "unwind"
+
+# NU8: no zcash_client_backend release builds on zcash_protocol 0.12 yet; same librustzcash
+# commit as the wallet core. Drop this once it is released.
+[patch.crates-io]
+zcash_client_backend = { git = "https://github.com/zcash/librustzcash", rev = "3479db432b4bf51a87d0d73c426c8963d82f7418" }
+zcash_client_sqlite = { git = "https://github.com/zcash/librustzcash", rev = "3479db432b4bf51a87d0d73c426c8963d82f7418" }
+zcash_pool_migration = { git = "https://github.com/zcash/librustzcash", rev = "3479db432b4bf51a87d0d73c426c8963d82f7418" }
+zcash_keys = { git = "https://github.com/zcash/librustzcash", rev = "3479db432b4bf51a87d0d73c426c8963d82f7418" }
+zcash_protocol = { git = "https://github.com/zcash/librustzcash", rev = "3479db432b4bf51a87d0d73c426c8963d82f7418" }
+zcash_primitives = { git = "https://github.com/zcash/librustzcash", rev = "3479db432b4bf51a87d0d73c426c8963d82f7418" }
+zcash_proofs = { git = "https://github.com/zcash/librustzcash", rev = "3479db432b4bf51a87d0d73c426c8963d82f7418" }
+zcash_address = { git = "https://github.com/zcash/librustzcash", rev = "3479db432b4bf51a87d0d73c426c8963d82f7418" }
+zcash_transparent = { git = "https://github.com/zcash/librustzcash", rev = "3479db432b4bf51a87d0d73c426c8963d82f7418" }
+zcash_encoding = { git = "https://github.com/zcash/librustzcash", rev = "3479db432b4bf51a87d0d73c426c8963d82f7418" }
+zip321 = { git = "https://github.com/zcash/librustzcash", rev = "3479db432b4bf51a87d0d73c426c8963d82f7418" }
+pczt = { git = "https://github.com/zcash/librustzcash", rev = "3479db432b4bf51a87d0d73c426c8963d82f7418" }
+equihash = { git = "https://github.com/zcash/librustzcash", rev = "3479db432b4bf51a87d0d73c426c8963d82f7418" }

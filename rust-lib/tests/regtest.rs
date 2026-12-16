@@ -49,7 +49,8 @@ fn heights_and_chain_names() {
     assert_eq!(ZNetwork::Regtest.branch_at(299), 0x5437_f330);
     assert_eq!(ZNetwork::Regtest.branch_at(300), 0x37a5_165b);
     assert_eq!(ZNetwork::Regtest.nu7_height(), None);
-    assert!(serde_json::from_str::<RegtestHeights>(r#"{"nu5":1,"nu8":2}"#).is_err());
+    assert!(serde_json::from_str::<RegtestHeights>(r#"{"nu5":1,"nu8":2}"#).is_ok());
+    assert!(serde_json::from_str::<RegtestHeights>(r#"{"nu5":1,"nu9":2}"#).is_err());
 
     let seen = |chain: &str, branch: &str, tip: u64| {
         let o = Observed {
