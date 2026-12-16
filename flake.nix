@@ -13,6 +13,11 @@
       url = "github:logos-co/logos-zebrad-module";
       inputs.logos-module-builder.follows = "logos-module-builder";
     };
+    # OPTIONAL in metadata.json: only its contract is consumed.
+    zakurad_module = {
+      url = "github:logos-co/logos-zakurad-module";
+      inputs.logos-module-builder.follows = "logos-module-builder";
+    };
   };
 
   outputs = inputs@{ self, logos-module-builder, ... }:
