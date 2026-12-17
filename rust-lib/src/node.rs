@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -159,6 +159,15 @@ pub struct Node {
     sink: Sink,
     wake: Notify,
     local: Mutex<BTreeMap<String, Arc<dyn LocalStatus>>>,
+    /// Node modules found not loaded, and when: asked again only after ABSENT_RETRY.
+    absent: Mutex<HashMap<String, (Instant, String)>>,
+}
+
+/// How long a node module that is not loaded goes unasked: each ask of one costs a timeout.
+pub const ABSENT_RETRY: Duration = Duration::from_secs(30);
+
+fn is_absent_error(e: &str) -> bool {
+    e.ends_with(" is not loaded") || e.ends_with(" is not installed")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -568,7 +577,7 @@ impl Node {
         for net in networks() {
             let _ = inner.changes(net);
         }
-        Arc::new(Self { inner: Mutex::new(inner), path, sink, wake: Notify::new(), local: Mutex::new(BTreeMap::new()) })
+        Arc::new(Self { inner: Mutex::new(inner), path, sink, wake: Notify::new(), local: Mutex::new(BTreeMap::new()), absent: Mutex::new(HashMap::new()) })
     }
 
     /// Notified when the servers or the proxy change, so the poller looks at once.
@@ -807,6 +816,12 @@ impl Node {
     /// Registers a named local-node status provider (`zebrad_module` or `zakurad_module`).
     pub fn set_local_provider(&self, module: &str, s: Arc<dyn LocalStatus>) {
         self.local.lock().unwrap().insert(module.into(), s);
+        self.forget_absent();
+    }
+
+    /// The next local_node() asks every node module again, as after the user picks one.
+    fn forget_absent(&self) {
+        self.absent.lock().unwrap().clear();
     }
 
     pub fn set_local_node_module(&self, network: &str, module: &str) -> String {
@@ -819,6 +834,7 @@ impl Node {
         } else {
             return reply::err("module must be zebrad_module, zakurad_module or empty");
         };
+        self.forget_absent();
         self.mutate(net, true, |cfg| {
             cfg.local_node_module = chosen.clone();
             Ok((reply::ok(json!({"network": net.name(), "localNodeModule": cfg.local_node_module})), vec![]))
@@ -839,6 +855,7 @@ impl Node {
     pub fn set_chain_source(&self, network: &str, source: &str) -> String {
         let Some(net) = ZNetwork::parse(network) else { return bad_network() };
         let Some(source) = ChainSource::parse(source) else { return reply::err("source must be public, local or own") };
+        self.forget_absent();
         self.mutate(net, true, |cfg| {
             if source == ChainSource::Own && cfg.own.is_none() {
                 return Err("set the address of your own server first".into());
@@ -902,9 +919,14 @@ impl Node {
             let guard = self.local.lock().unwrap();
             LOCAL_MODULES.iter().filter_map(|m| guard.get(*m).map(|p| ((*m).to_string(), p.clone()))).collect()
         };
-        let probed: HashMap<String, Result<Value, String>> = std::thread::scope(|scope| {
+        let skipped: HashMap<String, String> = {
+            let absent = self.absent.lock().unwrap();
+            absent.iter().filter(|(_, (at, _))| at.elapsed() < ABSENT_RETRY).map(|(m, (_, e))| (m.clone(), e.clone())).collect()
+        };
+        let mut probed: HashMap<String, Result<Value, String>> = std::thread::scope(|scope| {
             let handles: Vec<_> = providers
                 .into_iter()
+                .filter(|(name, _)| !skipped.contains_key(name))
                 .map(|(name, prov)| (name, scope.spawn(move || prov.status())))
                 .collect();
             handles
@@ -915,6 +937,20 @@ impl Node {
                 })
                 .collect()
         });
+        {
+            let mut absent = self.absent.lock().unwrap();
+            for (name, res) in &probed {
+                match res {
+                    Err(e) if is_absent_error(e) => {
+                        absent.insert(name.clone(), (Instant::now(), e.clone()));
+                    }
+                    _ => {
+                        absent.remove(name);
+                    }
+                }
+            }
+        }
+        probed.extend(skipped.into_iter().map(|(m, e)| (m, Err(e))));
 
         let mut nodes = Vec::with_capacity(LOCAL_MODULES.len());
         let mut parsed: HashMap<&'static str, (bool, Result<Value, String>, LocalPruning)> = HashMap::new();
@@ -975,12 +1011,16 @@ impl Node {
 
         let selected = match configured_module.as_deref() {
             Some(m) if is_known_local_module(m) => LOCAL_MODULES.iter().copied().find(|c| *c == m).unwrap_or(ZEBRAD_MODULE),
+            // Auto: a node running this network, else one that is loaded, else Zebra.
             _ => LOCAL_MODULES
                 .iter()
                 .copied()
                 .find(|m| parsed.get(m).is_some_and(|(avail, _, _)| *avail))
+                .or_else(|| LOCAL_MODULES.iter().copied().find(|m| parsed.get(m).is_some_and(|(_, r, _)| r.is_ok())))
                 .unwrap_or(ZEBRAD_MODULE),
         };
+        let none_loaded = parsed.values().all(|(_, r, _)| matches!(r, Err(e) if is_absent_error(e)));
+        let auto = !configured_module.as_deref().is_some_and(is_known_local_module);
         let selected_url = local_node_url(selected);
         let (available, res, _) = parsed.remove(selected).unwrap();
         match res {
@@ -997,7 +1037,7 @@ impl Node {
                 "available": false,
                 "module": selected,
                 "url": selected_url,
-                "error": e,
+                "error": if auto && none_loaded { "neither zebrad_module nor zakurad_module is loaded".to_string() } else { e },
                 "nodes": nodes,
             })),
         }
@@ -1113,7 +1153,7 @@ mod tests {
     #[test]
     fn local_node_takes_every_read_and_broadcasts_stay_on_tor() {
         let h = harness();
-        assert_eq!(v(h.node.local_node("testnet"))["error"], "zebrad_module is not installed");
+        assert_eq!(v(h.node.local_node("testnet"))["error"], "neither zebrad_module nor zakurad_module is loaded");
         h.take();
         assert_eq!(v(h.node.set_local_node("testnet", true))["localNode"], true);
         assert_eq!(h.take(), vec!["routes testnet"]);
@@ -1141,6 +1181,44 @@ mod tests {
             h.node.clear_suspect("testnet", id);
         }
         assert_eq!(ids(&v(h.node.route_table("testnet")), "sync"), broadcast);
+    }
+
+    /// Counts its asks; answers as a node module that is not loaded, or as a stopped one.
+    struct CountedLocal(&'static str, std::sync::atomic::AtomicUsize, bool);
+
+    impl LocalStatus for CountedLocal {
+        fn status(&self) -> Result<Value, String> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.2 { Ok(json!({"state": "stopped", "network": "Testnet"})) } else { Err(format!("{} is not loaded", self.0)) }
+        }
+    }
+
+    #[test]
+    fn auto_names_the_loaded_node_and_skips_an_absent_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let h = harness();
+        let zebra = Arc::new(CountedLocal(ZEBRAD_MODULE, AtomicUsize::new(0), false));
+        let zakura = Arc::new(CountedLocal(ZAKURAD_MODULE, AtomicUsize::new(0), true));
+        h.node.set_local_provider(ZEBRAD_MODULE, zebra.clone());
+        h.node.set_local_provider(ZAKURAD_MODULE, zakura.clone());
+        // Zakura is loaded but stopped, Zebra is not loaded: Auto names Zakura, without an error.
+        let ln = v(h.node.local_node("testnet"));
+        assert_eq!((&ln["module"], &ln["available"], &ln["status"]["state"]), (&json!(ZAKURAD_MODULE), &json!(false), &json!("stopped")));
+        assert!(ln.get("error").is_none());
+        // The absent one is not asked again for a while, and still reported.
+        let ln = v(h.node.local_node("testnet"));
+        assert_eq!((zebra.1.load(SeqCst), zakura.1.load(SeqCst)), (1, 2));
+        assert_eq!(ln["nodes"][0]["error"], "zebrad_module is not loaded");
+        // Picking a node asks every one again.
+        h.node.set_local_node_module("testnet", ZEBRAD_MODULE);
+        let ln = v(h.node.local_node("testnet"));
+        assert_eq!((zebra.1.load(SeqCst), &ln["module"], &ln["error"]), (2, &json!(ZEBRAD_MODULE), &json!("zebrad_module is not loaded")));
+        // Auto with neither loaded says so.
+        h.node.set_local_node_module("testnet", "");
+        let none = Node::open(None, Arc::new(|_| {}));
+        none.set_local_provider(ZEBRAD_MODULE, Arc::new(CountedLocal(ZEBRAD_MODULE, AtomicUsize::new(0), false)));
+        none.set_local_provider(ZAKURAD_MODULE, Arc::new(CountedLocal(ZAKURAD_MODULE, AtomicUsize::new(0), false)));
+        assert_eq!(v(none.local_node("testnet"))["error"], "neither zebrad_module nor zakurad_module is loaded");
     }
 
     fn answer(net: ZNetwork, chain: &str, branch: &str, tip: u64) -> ServerHealth {
